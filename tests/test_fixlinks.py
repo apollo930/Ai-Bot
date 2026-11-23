@@ -183,3 +183,49 @@ def test_fix_links_menu_answers(bot):
     person = types.SimpleNamespace(webhook_id=None, author=types.SimpleNamespace(bot=False), guild=types.SimpleNamespace(id=7),
                                    content="no links here", channel=ours.channel)
     assert menu(person) == "That message has no links I fix."
+
+
+@pytest.mark.parametrize("word, expected_edit, said", [
+    ("fixlink kk", "look https://kkinstagram.com/reel/K1/", "-# 🔧 Switched to kkinstagram.com."),
+    ("fixembed original", "look https://instagram.com/reel/K1/", "-# 🔧 Switched to instagram.com."),
+    ("fixlink 2", "look https://kkinstagram.com/reel/K1/", "-# 🔧 Switched to kkinstagram.com."),
+    ("fixlink zz", None, "-# 🔧 No fixer called `zz` for that link. Try a number (`1` ig.reaper113.xyz, `2` kkinstagram.com), a name, or `original`."),
+])
+def test_reply_fixlink_with_a_fixer_name_switches_it(bot, word, expected_edit, said):
+    target = repost(5, "https://ig.reaper113.xyz/reel/K1/", previewed=True)
+    hook = Hook([target])
+    channel = ReplyChannel([target], hook)
+    target.channel = channel
+    trigger = types.SimpleNamespace(
+        content=word, webhook_id=None, guild=types.SimpleNamespace(id=7), channel=channel,
+        author=types.SimpleNamespace(bot=False, name="vb"), deleted=False,
+        reference=types.SimpleNamespace(resolved=None, message_id=5),
+    )
+
+    async def delete():
+        trigger.deleted = True
+
+    trigger.delete = delete
+    asyncio.run(bot["on_message"](trigger))
+    assert hook.edits == ([(5, expected_edit)] if expected_edit else [])
+    assert channel.sent[-1][0] == said and trigger.deleted
+
+
+def test_urlrule_name_sets_and_removes(bot, tmp_path):
+    import json
+
+    said = []
+
+    async def send(text, **kw):
+        said.append(text)
+
+    i = types.SimpleNamespace(response=types.SimpleNamespace(send_message=send))
+    asyncio.run(bot["urlrule_name"].callback(i, "Backup", "kkinstagram.com"))
+    assert bot["fixer_names"] == {"backup": "kkinstagram.com"}
+    assert json.load(open("config.json"))["fixer_names"] == {"backup": "kkinstagram.com"}
+    asyncio.run(bot["urlrule_name"].callback(i, "x", "nowhere.example"))
+    assert "isn't a fixer" in said[-1]
+    asyncio.run(bot["urlrule_name"].callback(i, "2", "kkinstagram.com"))
+    assert "not just a number" in said[-1]
+    asyncio.run(bot["urlrule_name"].callback(i, "backup", None))
+    assert bot["fixer_names"] == {} and json.load(open("config.json"))["fixer_names"] == {}

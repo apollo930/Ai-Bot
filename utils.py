@@ -229,6 +229,60 @@ def page_rank(html: str) -> int:
 CARD_RE = re.compile(r"""<meta\b[^>]*\b(?:name|property)\s*=\s*["']twitter:card["'][^>]*>""", re.IGNORECASE)
 
 
+VIDEO_URL_KEYS = ("og:video:secure_url", "og:video:url", "og:video", "twitter:player:stream")
+
+
+def page_video_url(html: str) -> str | None:
+    """The video a fixer page points Discord at (may be relative), or None."""
+    for key in VIDEO_URL_KEYS:
+        found = meta_content(html, key)
+        if found:
+            return found
+    return None
+
+
+# Short names for fixers in "fixlink <name>": the first host of the link's rule that the
+# name starts (or is part of) wins, so "kk" -> kkinstagram.com, "vx" -> vxinstagram.com or
+# vxtwitter.com, "uu", "ig" -> ig.reaper113.xyz, "x" -> x.reaper113.xyz.
+FIXER_ALIASES = {"ours": "reaper113", "our": "reaper113", "mine": "reaper113", "instafix": "reaper113",
+                 "fxembed": "reaper113", "fx": "fixupx"}
+ORIGINAL_NAMES = {"original", "orig", "og", "instagram", "insta", "twitter", "reddit", "none", "plain"}
+FIXLINK_WORDS = {"fixlink", "fixlinks", "fixembed", "fixembeds"}
+
+
+def fixlink_command(text: str) -> tuple[bool, str | None] | None:
+    """(True, fixer name or None) for a "fixlink" / "fixembed [name]" message, else None."""
+    words = (text or "").lower().split()
+    if not words or words[0] not in FIXLINK_WORDS or len(words) > 2:
+        return None
+    return True, (words[1] if len(words) == 2 else None)
+
+
+MAIN_NAMES = {"main", "default", "first", "primary"}  # the rule's first fixer
+
+
+def pick_host(rule: dict, name: str, custom: dict | None = None) -> str | None:
+    """The rule's fixer host a short name means, or None. In order: a number (its place in the
+    rule: "1" is the first fixer, "2" the next), "main"/"default", a custom name from
+    /urlrule name (config.json "fixer_names", used only when that host is in this rule), the
+    built-in nicknames ("ours", "fx"), then the first host the name starts or is part of
+    ("k"/"kk" -> kkinstagram.com, "uu", "vx")."""
+    hosts = rule_hosts(rule)
+    name = (name or "").lower().strip()
+    if not name:
+        return None
+    if name.isdigit():
+        return hosts[int(name) - 1] if 1 <= int(name) <= len(hosts) else None
+    if name in MAIN_NAMES:
+        return hosts[0] if hosts else None
+    mapped = (custom or {}).get(name)
+    if mapped and mapped in hosts:
+        return mapped
+    name = FIXER_ALIASES.get(name, name)
+    return (next((h for h in hosts if h == name or h.startswith(name)), None)
+            or next((h for h in hosts if name in h), None))
+
+
 def page_media(html: str) -> str | None:
     """"video", "image" or None (text only) from a fixer page's twitter:card."""
     m = CARD_RE.search(html or "")

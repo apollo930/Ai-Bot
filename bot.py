@@ -1,4 +1,4 @@
-import discord, os, utils, json, asyncio, time, aiohttp, io, glob, re, sys, tempfile
+import discord, os, utils, json, asyncio, time, aiohttp, io, glob, re, sys, tempfile, urllib.parse
 from discord.ext import tasks
 from dotenv import load_dotenv
 from typing import Literal
@@ -37,7 +37,6 @@ FALLBACK_TIMEOUT = 60  # seconds yt-dlp gets to fetch a post's video when no fix
 EMBED_CHECK_AFTER = 8
 EMBED_RETRIES = 2  # 1: the same fixer again (a slightly different URL makes Discord refetch), 2: the next fixer
 FIXLINKS_SCAN = 300  # /fixlinks looks this many messages back for reposts
-FIXLINK_WORDS = {"fixlink", "fixlinks"}  # reply with one of these to fix that message's links
 OWN_EMBED_HOSTS = {"www.instagram.com", "instagram.com", "x.com"}  # urls of embeds the bot attaches itself (galleries)
 DEAD_STATUSES = {404, 410, 451}  # gone for good (403 isn't: some sites refuse bots but work for people)
 
@@ -78,6 +77,8 @@ def run_discord_bot():
 					data = json.load(f)
 					url_rules.clear()
 					url_rules.extend(data.get("url_rules", []))
+					fixer_names.clear()
+					fixer_names.update(data.get("fixer_names", {}))
 					reactions.clear()
 					reactions.update(data.get("reactions", {}))
 			except FileNotFoundError:
@@ -163,6 +164,8 @@ def run_discord_bot():
 						page["lang"] = utils.page_lang(html)
 						page["media"] = utils.page_media(html)
 						page["rank"] = utils.page_rank(html)
+						video = utils.page_video_url(html)
+						page["video_url"] = urllib.parse.urljoin(str(resp.url), video) if video else None
 					if utils.has_embed_media(html) or (text_ok and utils.has_text_embed(html)):
 						return None
 					return "no image/video in its page (post not found or blocked)"
@@ -202,9 +205,7 @@ def run_discord_bot():
 					media = pages[candidate].get("media")
 					if len(fixed_cache) > 500:
 						fixed_cache.clear()
-						page_ranks.clear()
 					fixed_cache[url] = (time.time(), candidate, media)
-					page_ranks[candidate] = pages[candidate].get("rank", 0)
 					return candidate, media
 				steps.append(f"✗ `{host}`: {problem}")
 				print(f"Fixer {host} has no embed for {url}: {problem}", flush=True)
@@ -470,49 +471,80 @@ def run_discord_bot():
 			while len(fix_details) > DETAILS_KEPT:
 				fix_details.pop(next(iter(fix_details)))
 
+		async def video_plays(video_url: str) -> bool:
+			"""True if a page's video link really serves a video. uuinstagram's /videos/ link, for
+			one, redirects to the reel's cover JPEG when Instagram withholds the video."""
+			nonlocal http
+			if http is None or http.closed:
+				http = aiohttp.ClientSession(headers={"User-Agent": utils.PROBE_UA})
+			try:
+				async with http.get(video_url, headers={"Range": "bytes=0-1023"}, timeout=aiohttp.ClientTimeout(total=15), max_redirects=5) as resp:
+					return resp.status in (200, 206) and resp.content_type.startswith("video/")
+			except Exception:
+				return False
+
+		async def shown(candidate: str, rule: dict) -> tuple[int | None, str | None]:
+			"""(how much this fixer's page really shows Discord: utils.RANK_NAMES, or None when it
+			doesn't work, what went wrong). A page that claims a video Discord can't play counts as
+			a bare text card, since that's all Discord shows for it."""
+			page = {}
+			problem = await embed_problem(candidate, page, rule.get("domain"), utils.own_embed_works(rule))
+			if problem is not None:
+				return None, problem
+			rank = page.get("rank", 0)
+			if rank == 3 and page.get("video_url") and not await video_plays(page["video_url"]):
+				return 1, None
+			return rank, None
+
 		async def next_fixer(url: str, rule: dict, current: str, steps: list) -> str | None:
-			"""After Discord showed no preview for current: the rule's next fixer that passes the
-			check, or for a site whose own embed works (Reddit) the original link. None if neither."""
+			"""After Discord showed no preview for current: the rule's next fixer that works and shows
+			at least as much as current would (never a cover image or a bare card in place of a
+			video), or for a site whose own embed works (Reddit) the original link. None if neither."""
 			hosts = utils.rule_hosts(rule)
 			host = utils.host_of(current)
+			have, _ = await shown(current, rule)  # None: current doesn't answer us either
 			for other in hosts[hosts.index(host) + 1:] if host in hosts else []:
 				candidate = utils.fix_url(url, rule, other)
-				problem = await embed_problem(candidate, {}, rule.get("domain"), utils.own_embed_works(rule))
-				if problem is None:
+				rank, problem = await shown(candidate, rule)
+				if rank is None:
+					steps.append(f"✗ `{other}`: {problem}")
+				elif have is not None and rank < have:
+					steps.append(f"✗ `{other}`: shows only {utils.RANK_NAMES[rank]}, `{host}` has {utils.RANK_NAMES[have]}")
+				else:
 					steps.append(f"↻ switched to `{other}`")
+					print(f"Switched {url} from {host} to {other} (no preview from Discord)", flush=True)
 					return candidate
-				steps.append(f"✗ `{other}`: {problem}")
 			if utils.own_embed_works(rule):
 				steps.append("↻ switched back to the original link (its own embed)")
 				return url
 			return None
 
 		async def better_fixer(url: str, rule: dict, current: str, steps: list) -> str | None:
-			"""Another of the rule's fixers that shows more of this post than current does (the video
-			over an image, an image over a text card), or None. Asked after the repost is out, so
-			the first fixer that works never holds it up: Instagram sometimes gives ours only a
-			reel's cover frame while another fixer still gets the video."""
+			"""Another of the rule's fixers that really shows more of this post than current does (a
+			playable video over an image, an image over a text card), or None. Asked after the repost
+			is out, so the first fixer that works never holds it up: Instagram sometimes gives ours
+			only a reel's cover frame while another fixer still gets the video. Nothing changes when
+			current already shows the video or doesn't answer the check."""
 			hosts = utils.rule_hosts(rule)
 			host = utils.host_of(current)
 			if host not in hosts or len(hosts) < 2:
 				return None
-			have = page_ranks.get(current)
-			if have is None:
-				page = {}
-				have = page.get("rank", 0) if await embed_problem(current, page, rule.get("domain")) is None else 0
-				page_ranks[current] = have
+			have, _ = await shown(current, rule)
+			if have is None or have >= 3:
+				return None
 			best, best_rank = None, have
 			for other in hosts:
-				if have >= 3 or best_rank >= 3:
-					break
 				if other == host:
 					continue
-				candidate, page = utils.fix_url(url, rule, other), {}
-				if await embed_problem(candidate, page, rule.get("domain")) is None and page.get("rank", 0) > best_rank:
-					best, best_rank = candidate, page["rank"]
+				candidate = utils.fix_url(url, rule, other)
+				rank, _ = await shown(candidate, rule)
+				if rank is not None and rank > best_rank:
+					best, best_rank = candidate, rank
+					if rank >= 3:
+						break
 			if best:
-				page_ranks[best] = best_rank
 				steps.append(f"⬆️ `{utils.host_of(best)}` shows {utils.RANK_NAMES[best_rank]} where `{host}` showed {utils.RANK_NAMES[have]}: switched to it")
+				print(f"Switched {url} from {host} to {utils.host_of(best)} (rank {have} -> {best_rank})", flush=True)
 			return best
 
 		async def apply_better(webhook, message_id: int, content: str, watched: dict, rules: dict, steps: dict, thread) -> str | None:
@@ -761,7 +793,7 @@ def run_discord_bot():
 				return
 
 			if (message.reference and message.guild and not message.webhook_id and not message.author.bot
-					and user_message.strip().lower() in FIXLINK_WORDS):
+					and utils.fixlink_command(user_message)):
 				await fixlink_reply(message)
 				return
 
@@ -789,8 +821,14 @@ def run_discord_bot():
 					ref = await message.channel.fetch_message(message.reference.message_id)
 				except discord.HTTPException:
 					ref = None
+			_, fixer = utils.fixlink_command(message.content)
 			async with message.channel.typing():
-				result = await fix_one(ref, "fixlink reply") if ref else "I can't find the message you replied to."
+				if not ref:
+					result = "I can't find the message you replied to."
+				elif fixer:
+					result = await switch_fixer(ref, fixer)
+				else:
+					result = await fix_one(ref, "fixlink reply")
 			try:
 				await message.delete()
 			except discord.HTTPException:
@@ -898,9 +936,9 @@ def run_discord_bot():
 		FXEMBED_API = "https://xapi.reaper113.xyz"  # its JSON API: a post's photos and videos, for spoilered X links
 		APPLE_COUNTRY = "IN"  # Apple Music store the "Apple Music" button links into
 		url_rules = []
+		fixer_names = {}  # custom short name -> fixer host, for "fixlink <name>" (config.json "fixer_names")
 		fixed_cache = {}
 		fix_details = {}  # message id (original and repost) -> per-link attempt lines
-		page_ranks = {}  # fixer URL -> how much its page showed (utils.page_rank), for better_fixer
 		watch_tasks = set()  # running watch_embeds checks (kept here so they aren't garbage-collected)
 		seen_links = utils.SeenLinks("links.db")
 		repost_owners = utils.RepostOwners("links.db")
@@ -1151,6 +1189,41 @@ def run_discord_bot():
 			remember_details(steps, message.id)
 			return result
 
+		async def switch_fixer(message, name: str) -> str:
+			"""A "fixlink kk"-style reply: move the repost's links to the fixer named (or "original" for
+			the plain link), without checking it first. Reposts are webhook messages nobody can edit
+			by hand, so this is the manual override."""
+			webhook, thread = await repost_webhook(message.channel)
+			if not message.webhook_id or not webhook or message.webhook_id != webhook.id:
+				return "That isn't one of my reposts (for a normal message, reply with just `fixlink`)."
+			links = utils.fixer_links(message.content, url_rules)
+			if not links:
+				return "That repost has no links I can switch."
+			content, done, steps = message.content, [], fix_details.get(message.id) or {}
+			for fixed, rule, original in links:
+				if name in utils.ORIGINAL_NAMES:
+					new = original
+				else:
+					host = utils.pick_host(rule, name, fixer_names)
+					if not host:
+						continue
+					new = utils.fix_url(original, rule, host)
+				if new != fixed:
+					content = content.replace(fixed, new)
+					done.append(utils.host_of(new))
+					steps.setdefault(original, []).append(f"✋ switched to `{utils.host_of(new)}` by a fixlink reply")
+			if not done:
+				hosts = list(dict.fromkeys(h for _f, r, _o in links for h in utils.rule_hosts(r)))
+				numbered = ", ".join(f"`{i}` {h}" for i, h in enumerate(hosts, 1))
+				return f"No fixer called `{name}` for that link. Try a number ({numbered}), a name, or `original`."
+			where = {"thread": thread} if thread else {}
+			try:
+				await webhook.edit_message(message.id, content=content, **where)
+			except discord.HTTPException as e:
+				return f"Couldn't edit it: {e}"
+			remember_details(steps, message.id)
+			return f"Switched to {', '.join(dict.fromkeys(done))}."
+
 		async def fix_one(message, how: str) -> str:
 			"""Fix one message's links on request (a "fixlink" reply, or Apps → Fix links): a repost of
 			ours gets the preview repair, and someone's message the bot left alone is fixed again.
@@ -1292,10 +1365,47 @@ def run_discord_bot():
 				await interaction.response.send_message("No rules configured.", ephemeral=True)
 				return
 			lines = [
-				f"{i+1}. `{r['domain']}` → " + " → ".join(f"`{h}`" for h in utils.rule_hosts(r)) + (f" (drop: {', '.join(r['drop'])})" if r.get("drop") else "")
+				f"{i+1}. `{r['domain']}` → " + " → ".join(f"`{n}` {h}" for n, h in enumerate(utils.rule_hosts(r), 1)) + (f" (drop: {', '.join(r['drop'])})" if r.get("drop") else "")
 				for i, r in enumerate(url_rules)
 			]
+			if fixer_names:
+				lines.append("Names for `fixlink <name>`: " + ", ".join(f"`{n}` → {h}" for n, h in sorted(fixer_names.items())))
+			lines.append("-# Reply to a repost with `fixlink <number|name|original>` to switch its link.")
 			await interaction.response.send_message("\n".join(lines), ephemeral=True			)
+
+		def save_fixer_names():
+			data = {}
+			try:
+				with open("config.json") as f:
+					data = json.load(f)  # keep url_rules, reactions and anything else saved there
+			except (FileNotFoundError, json.JSONDecodeError):
+				pass
+			data["fixer_names"] = dict(fixer_names)
+			with open("config.json", "w") as f:
+				json.dump(data, f)
+
+		@urlrule.command(name="name", description="Give a fixer a short name for \"fixlink <name>\" replies (no host: remove the name)")
+		@discord.app_commands.describe(name="Short name, e.g. main, kk, backup", host="Fixer host from a rule, e.g. ig.reaper113.xyz")
+		@discord.app_commands.default_permissions(manage_guild=True)
+		async def urlrule_name(interaction: discord.Interaction, name: str, host: str = None):
+			name = name.lower().strip()
+			if not re.fullmatch(r"[a-z0-9_-]{1,20}", name) or name.isdigit():
+				await interaction.response.send_message("Names are 1–20 letters, digits, `-` or `_`, and not just a number (numbers already mean the fixer's place in the rule).", ephemeral=True)
+				return
+			if not host:
+				if fixer_names.pop(name, None) is None:
+					await interaction.response.send_message(f"No fixer is called `{name}`.", ephemeral=True)
+					return
+				save_fixer_names()
+				await interaction.response.send_message(f"✅ Removed the name `{name}`.", ephemeral=True)
+				return
+			host = host.lower().strip()
+			if not any(host in utils.rule_hosts(r) for r in url_rules):
+				await interaction.response.send_message(f"`{host}` isn't a fixer in any rule (see `/urlrule list`).", ephemeral=True)
+				return
+			fixer_names[name] = host
+			save_fixer_names()
+			await interaction.response.send_message(f"✅ `fixlink {name}` now switches a repost to `{host}`.", ephemeral=True)
 
 		tree.add_command(urlrule)
 

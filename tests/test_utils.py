@@ -247,3 +247,35 @@ def test_page_rank():
     assert utils.page_rank('<meta name="twitter:card" content="summary_large_image"><meta property="og:image" content="https://a/i.jpg">') == 2
     assert utils.page_rank('<meta property="og:title" content="hi"><meta property="og:image" content="">') == 1
     assert utils.page_rank('<link rel="alternate" type="application/activity+json" href="https://x/api">') == 3
+
+
+def test_fixlink_command_and_pick_host():
+    assert utils.fixlink_command("fixlink") == (True, None)
+    assert utils.fixlink_command("FixEmbed kk") == (True, "kk")
+    assert utils.fixlink_command("fixlink this please now") is None
+    assert utils.fixlink_command("hello") is None
+    ig = {"domain": "instagram.com", "replacement": ["ig.reaper113.xyz", "kkinstagram.com", "vxinstagram.com", "uuinstagram.com"]}
+    x = {"domain": "x.com", "replacement": ["fixupx.com", "x.reaper113.xyz", "vxtwitter.com"]}
+    assert utils.pick_host(ig, "kk") == "kkinstagram.com"
+    assert utils.pick_host(ig, "uu") == "uuinstagram.com"
+    assert utils.pick_host(ig, "ours") == "ig.reaper113.xyz"
+    assert utils.pick_host(ig, "ig") == "ig.reaper113.xyz"
+    assert utils.pick_host(x, "vx") == "vxtwitter.com"
+    assert utils.pick_host(x, "fx") == "fixupx.com"
+    assert utils.pick_host(x, "ours") == "x.reaper113.xyz"
+    assert utils.pick_host(ig, "zz") is None
+
+
+def test_pick_host_numbers_main_and_custom_names():
+    ig = {"domain": "instagram.com", "replacement": ["ig.reaper113.xyz", "kkinstagram.com", "vxinstagram.com", "uuinstagram.com"]}
+    x = {"domain": "x.com", "replacement": ["fixupx.com", "x.reaper113.xyz", "vxtwitter.com"]}
+    assert utils.pick_host(ig, "1") == "ig.reaper113.xyz"
+    assert utils.pick_host(ig, "2") == "kkinstagram.com"
+    assert utils.pick_host(ig, "9") is None
+    assert utils.pick_host(ig, "main") == "ig.reaper113.xyz"
+    assert utils.pick_host(x, "default") == "fixupx.com"
+    assert utils.pick_host(ig, "k") == "kkinstagram.com"
+    names = {"backup": "uuinstagram.com", "home": "x.reaper113.xyz"}
+    assert utils.pick_host(ig, "backup", names) == "uuinstagram.com"
+    assert utils.pick_host(x, "home", names) == "x.reaper113.xyz"
+    assert utils.pick_host(ig, "home", names) is None  # that host isn't in the Instagram rule

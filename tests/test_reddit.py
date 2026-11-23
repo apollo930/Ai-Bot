@@ -15,10 +15,18 @@ IMAGE = '<meta name="twitter:card" content="summary_large_image"><meta property=
 LINK = '<meta name="twitter:card" content="summary"><meta property="og:image" content="https://external-preview.redd.it/x.jpeg">'
 
 
+class FakeURL(str):
+    """A URL string with .host, like yarl.URL."""
+
+    @property
+    def host(self):
+        return self.split("/")[2]
+
+
 class FakeResponse:
-    def __init__(self, url, status, body):
-        self.url = types.SimpleNamespace(host=url.split("/")[2])
-        self.status, self.content_type = status, "text/html"
+    def __init__(self, url, status, body, content_type="text/html"):
+        self.url = FakeURL(url)
+        self.status, self.content_type = status, content_type
         self.content = types.SimpleNamespace(iter_chunked=self._chunks)
         self._body = body.encode()
 
@@ -43,8 +51,8 @@ class FakeSession:
 
     def get(self, url, **kw):
         FakeSession.requested.append(url)
-        status, body = next(((s, b) for key, (s, b) in FakeSession.pages.items() if key in url), (404, ""))
-        return FakeResponse(url, status, body)
+        page = next((v for key, v in FakeSession.pages.items() if key in url), (404, ""))
+        return FakeResponse(url, *page)  # (status, body[, content type])
 
 
 @pytest.fixture
