@@ -30,6 +30,11 @@ class FakeResponse:
         self.content = types.SimpleNamespace(iter_chunked=self._chunks)
         self._body = body.encode()
 
+    async def json(self, content_type=None):
+        import json
+
+        return json.loads(self._body)
+
     async def _chunks(self, n):
         # like vxreddit: the page arrives in small pieces
         for i in range(0, len(self._body), 40):

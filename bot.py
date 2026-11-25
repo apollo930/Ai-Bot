@@ -297,6 +297,46 @@ def run_discord_bot():
 				embed.set_footer(text=f"+ {total - len(files)} more on X")
 			return files, embed, total
 
+		async def instafix_post(url: str) -> dict | None:
+			"""InstaFix's JSON for an Instagram post (/api/p/<code>: media, username, caption and its
+			English translation), or None."""
+			code = utils.instagram_shortcode(url)
+			if not INSTAFIX_API or not code:
+				return None
+			nonlocal http
+			if http is None or http.closed:
+				http = aiohttp.ClientSession(headers={"User-Agent": utils.PROBE_UA})
+			try:
+				async with http.get(f"{INSTAFIX_API}/api/p/{code}", timeout=aiohttp.ClientTimeout(total=10)) as resp:
+					if resp.status != 200:
+						return None
+					return await resp.json(content_type=None)
+			except Exception as e:
+				print(f"InstaFix API failed for {code}: {e.__class__.__name__}", flush=True)
+				return None
+
+		def caption_embed(url: str, post: dict, spoiler: bool = False) -> discord.Embed:
+			"""The card that goes with media the bot attaches itself (a carousel's photos, a reel's
+			video): the @author, and the caption, or its English translation plus the original when
+			InstaFix translated it. Its link is instagram.com, so the preview check skips it."""
+			embed = discord.Embed(url=utils.instagram_url(url), color=0xE1306C)
+			if post.get("username"):
+				embed.set_author(name=f"@{post['username']}", url=f"https://www.instagram.com/{post['username']}/")
+			caption = (post.get("caption") or "").strip()
+			translated = (post.get("caption_translated") or "").strip()
+			if translated:
+				# InstaFix adds the English translation when the caption is in another language
+				lang = post.get("caption_lang_name") or post.get("caption_lang")
+				embed.description = (
+					f"📑 Translated from {lang}\n\n{utils.clip(translated, 500)}"
+					f"\n\n**Original:** {utils.clip(caption, 250)}"
+				)
+			elif caption:
+				embed.description = utils.clip(caption, 300)
+			if spoiler and embed.description:
+				embed.description = f"||{embed.description}||"
+			return embed
+
 		async def instagram_gallery(url: str, room: int, size_limit: int, spoiler: bool = False):
 			"""For an Instagram carousel: (files, embed, total items), so the repost carries the
 			real photos and videos, in order, as a Discord gallery instead of one grid image
@@ -307,16 +347,8 @@ def run_discord_bot():
 			code = utils.instagram_shortcode(url)
 			if not INSTAFIX_API or not code or room <= 0:
 				return None
-			nonlocal http
-			if http is None or http.closed:
-				http = aiohttp.ClientSession(headers={"User-Agent": utils.PROBE_UA})
-			try:
-				async with http.get(f"{INSTAFIX_API}/api/p/{code}", timeout=aiohttp.ClientTimeout(total=10)) as resp:
-					if resp.status != 200:
-						return None
-					post = await resp.json(content_type=None)
-			except Exception as e:
-				print(f"InstaFix API failed for {code}: {e.__class__.__name__}", flush=True)
+			post = await instafix_post(url)
+			if not post:
 				return None
 			media = [m for m in post.get("media") or [] if m.get("type") in ("image", "video") and m.get("url")]
 			# single posts too when spoilered: Discord doesn't preview a link inside spoiler bars
@@ -343,22 +375,7 @@ def run_discord_bot():
 			files = [f for f in got if f]
 			if not files:
 				return None
-			embed = discord.Embed(url=utils.instagram_url(url), color=0xE1306C)
-			if post.get("username"):
-				embed.set_author(name=f"@{post['username']}", url=f"https://www.instagram.com/{post['username']}/")
-			caption = (post.get("caption") or "").strip()
-			translated = (post.get("caption_translated") or "").strip()
-			if translated:
-				# InstaFix adds the English translation when the caption is in another language
-				lang = post.get("caption_lang_name") or post.get("caption_lang")
-				embed.description = (
-					f"📑 Translated from {lang}\n\n{utils.clip(translated, 500)}"
-					f"\n\n**Original:** {utils.clip(caption, 250)}"
-				)
-			elif caption:
-				embed.description = utils.clip(caption, 300)
-			if spoiler and embed.description:
-				embed.description = f"||{embed.description}||"
+			embed = caption_embed(url, post, spoiler)
 			# what isn't attached: too big to upload, failed to download, or past the 10-file cap
 			missing = [m["type"] for m, f in zip(media, got, strict=False) if not f] + [m["type"] for m in media[room:]]
 			parts = []
@@ -555,7 +572,7 @@ def run_discord_bot():
 			watched. Returns the repost's text afterwards, or None when it was deleted or edited
 			meanwhile."""
 			found = await asyncio.gather(*(better_fixer(u, rules[u], f, steps[u]) for u, f in watched.items()))
-			new, files = content, []
+			new, files, cards = content, [], []
 			for (url, fixed), (better, rank) in zip(list(watched.items()), found):
 				if better:
 					new = new.replace(fixed, better)
@@ -566,6 +583,10 @@ def run_discord_bot():
 						files.append(video)
 						new = new.replace(fixed, f"<{fixed}>")
 						del watched[url]
+						# the hidden preview carried the caption (and its translation): keep it as a card
+						post = await instafix_post(url)
+						if post and (post.get("caption") or post.get("username")):
+							cards.append(caption_embed(url, post))
 						print(f"Attached the video of {url} (no fixer had it)", flush=True)
 			if new == content and not files:
 				return content
@@ -575,7 +596,8 @@ def run_discord_bot():
 				if current.content != content:
 					return None  # edited with "Edit repost": leave it alone
 				if files:
-					await webhook.edit_message(message_id, content=new, attachments=[*attachments, *files], **where)
+					extra = {"embeds": cards} if cards else {}
+					await webhook.edit_message(message_id, content=new, attachments=[*attachments, *files], **extra, **where)
 				else:
 					await webhook.edit_message(message_id, content=new, **where)
 			except discord.HTTPException as e:

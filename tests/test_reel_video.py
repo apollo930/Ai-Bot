@@ -28,9 +28,10 @@ class Hook:
         link = self.content.split()[-1].strip("<>")
         return types.SimpleNamespace(id=mid, content=self.content, embeds=[embed(link)])
 
-    async def edit_message(self, mid, content=None, attachments=None, **kw):
+    async def edit_message(self, mid, content=None, attachments=None, embeds=None, **kw):
         self.content = content
         self.edits.append((content, [a.filename for a in attachments] if attachments is not None else None))
+        self.embeds = [e.to_dict() for e in embeds or []]
 
 
 @pytest.fixture
@@ -87,3 +88,18 @@ def test_no_room_no_download(bot, monkeypatch):
     FakeSession.pages = dict(EVERYONE_COVER)
     hook, steps, fake = after_repost(bot, monkeypatch, room=0)
     assert hook.edits == [] and fake.args is None
+
+
+def test_the_attached_video_keeps_the_caption_and_its_translation(bot, monkeypatch):
+    import json
+
+    post = {"post_id": "AbC", "username": "someone", "caption": "これはテスト", "caption_translated": "This is a test",
+            "caption_lang": "ja", "caption_lang_name": "Japanese", "media": [{"type": "image", "url": "https://cdn/cover.jpg"}]}
+    # first match wins in FakeSession, so the API path goes before the plain host
+    FakeSession.pages = {"ig.reaper113.xyz/api/p/AbC": (200, json.dumps(post), "application/json"), **EVERYONE_COVER}
+    hook, steps, _ = after_repost(bot, monkeypatch)
+    assert hook.edits == [(f"look <{OURS}>", ["ig_AbC.mp4"])]
+    card = hook.embeds[0]
+    assert card["author"]["name"] == "@someone"
+    assert card["description"] == "📑 Translated from Japanese\n\nThis is a test\n\n**Original:** これはテスト"
+    assert card["url"] == "https://www.instagram.com/reel/AbC/"
