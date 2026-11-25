@@ -279,3 +279,11 @@ def test_pick_host_numbers_main_and_custom_names():
     assert utils.pick_host(ig, "backup", names) == "uuinstagram.com"
     assert utils.pick_host(x, "home", names) == "x.reaper113.xyz"
     assert utils.pick_host(ig, "home", names) is None  # that host isn't in the Instagram rule
+
+
+def test_instagram_reel():
+    assert utils.instagram_reel("https://www.instagram.com/reel/AbC/")
+    assert utils.instagram_reel("https://instagram.com/reels/AbC")
+    assert utils.instagram_reel("https://www.instagram.com/someone/reel/AbC/?igsh=x")
+    assert not utils.instagram_reel("https://www.instagram.com/p/AbC/")
+    assert not utils.instagram_reel("https://x.com/u/status/1")

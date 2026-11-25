@@ -215,7 +215,7 @@ def run_discord_bot():
 				return None, utils.KEEP_ORIGINAL
 			return None, None
 
-		async def download_video(url: str, max_bytes: int, spoiler: bool, steps: list) -> discord.File | None:
+		async def download_video(url: str, max_bytes: int, spoiler: bool, steps: list, why: str = "no fixer worked") -> discord.File | None:
 			"""Last resort when no fixer embeds a post: fetch its video with yt-dlp (a separate process,
 			at most max_bytes and FALLBACK_TIMEOUT seconds) to attach to the repost."""
 			if max_bytes <= 0:
@@ -247,7 +247,7 @@ def run_discord_bot():
 					return None
 				with open(path, "rb") as f:
 					data = f.read()
-			steps.append(f"📥 no fixer worked, so the video was downloaded and attached ({size / 2**20:.1f} MB, yt-dlp)")
+			steps.append(f"📥 {why}, so the video was downloaded and attached ({size / 2**20:.1f} MB, yt-dlp)")
 			name = utils.link_key(url).replace(":", "_").replace("/", "_")[:60]
 			return discord.File(io.BytesIO(data), filename=f"{name}{os.path.splitext(path)[1]}", spoiler=spoiler)
 
@@ -519,19 +519,18 @@ def run_discord_bot():
 				return url
 			return None
 
-		async def better_fixer(url: str, rule: dict, current: str, steps: list) -> str | None:
-			"""Another of the rule's fixers that really shows more of this post than current does (a
-			playable video over an image, an image over a text card), or None. Asked after the repost
+		async def better_fixer(url: str, rule: dict, current: str, steps: list) -> tuple[str | None, int | None]:
+			"""(another of the rule's fixers that really shows more of this post than current does (a
+			playable video over an image, an image over a text card) or None, how much the link shows
+			then: utils.RANK_NAMES, None when current doesn't answer the check). Asked after the repost
 			is out, so the first fixer that works never holds it up: Instagram sometimes gives ours
 			only a reel's cover frame while another fixer still gets the video. Nothing changes when
 			current already shows the video or doesn't answer the check."""
 			hosts = utils.rule_hosts(rule)
 			host = utils.host_of(current)
-			if host not in hosts or len(hosts) < 2:
-				return None
 			have, _ = await shown(current, rule)
-			if have is None or have >= 3:
-				return None
+			if have is None or have >= 3 or host not in hosts or len(hosts) < 2:
+				return None, have
 			best, best_rank = None, have
 			for other in hosts:
 				if other == host:
@@ -545,33 +544,50 @@ def run_discord_bot():
 			if best:
 				steps.append(f"⬆️ `{utils.host_of(best)}` shows {utils.RANK_NAMES[best_rank]} where `{host}` showed {utils.RANK_NAMES[have]}: switched to it")
 				print(f"Switched {url} from {host} to {utils.host_of(best)} (rank {have} -> {best_rank})", flush=True)
-			return best
+			return best, best_rank
 
-		async def apply_better(webhook, message_id: int, content: str, watched: dict, rules: dict, steps: dict, thread) -> str | None:
-			"""Switch the repost's links to better fixers where there are any (better_fixer).
-			Returns the repost's text afterwards, or None when it was deleted or edited meanwhile."""
+		async def apply_better(webhook, message_id: int, content: str, watched: dict, rules: dict, steps: dict, thread,
+				room: int = 0, attachments=()) -> str | None:
+			"""Switch the repost's links to better fixers where there are any (better_fixer). An
+			Instagram reel that no fixer shows the video of (Instagram gives them all only the cover
+			frame) gets the video downloaded with yt-dlp and attached instead, within room bytes,
+			one per repost, with the link's still-image preview hidden; that link then leaves
+			watched. Returns the repost's text afterwards, or None when it was deleted or edited
+			meanwhile."""
 			found = await asyncio.gather(*(better_fixer(u, rules[u], f, steps[u]) for u, f in watched.items()))
-			new = content
-			for (url, fixed), better in zip(list(watched.items()), found):
+			new, files = content, []
+			for (url, fixed), (better, rank) in zip(list(watched.items()), found):
 				if better:
 					new = new.replace(fixed, better)
-					watched[url] = better
-			if new == content:
+					watched[url] = fixed = better
+				if rank is not None and rank < 3 and utils.instagram_reel(url) and not files:
+					video = await download_video(url, room, False, steps[url], why="no fixer had the reel's video, only its cover")
+					if video:
+						files.append(video)
+						new = new.replace(fixed, f"<{fixed}>")
+						del watched[url]
+						print(f"Attached the video of {url} (no fixer had it)", flush=True)
+			if new == content and not files:
 				return content
 			where = {"thread": thread} if thread else {}
 			try:
 				current = await webhook.fetch_message(message_id, **where)
 				if current.content != content:
 					return None  # edited with "Edit repost": leave it alone
-				await webhook.edit_message(message_id, content=new, **where)
-			except discord.HTTPException:
+				if files:
+					await webhook.edit_message(message_id, content=new, attachments=[*attachments, *files], **where)
+				else:
+					await webhook.edit_message(message_id, content=new, **where)
+			except discord.HTTPException as e:
+				print(f"Couldn't update repost {message_id}: {e}", flush=True)
 				return None
 			return new
 
-		async def after_repost(webhook, sent, watched: dict, rules: dict, steps: dict, thread):
-			"""In the background after a repost: better fixers first, then the preview check."""
-			content = await apply_better(webhook, sent.id, sent.content, watched, rules, steps, thread)
-			if content is not None:
+		async def after_repost(webhook, sent, watched: dict, rules: dict, steps: dict, thread, room: int = 0):
+			"""In the background after a repost: better fixers (or the reel's video attached) first,
+			then the preview check."""
+			content = await apply_better(webhook, sent.id, sent.content, watched, rules, steps, thread, room, getattr(sent, "attachments", None) or [])
+			if content is not None and watched:
 				await watch_embeds(webhook, sent, watched, rules, steps, thread, content=content)
 
 		async def watch_embeds(webhook, sent, watched: dict, rules: dict, steps: dict, thread,
@@ -754,7 +770,9 @@ def run_discord_bot():
 			# links Discord should preview: fixed ones shown openly (not <suppressed>, spoilered or a gallery's)
 			watched = {u: f for u, f in chosen.items() if not f.startswith("<") and u not in spoilered and u != gallery_url}
 			if watched:
-				task = asyncio.create_task(after_repost(webhook, sent, watched, unique, steps, kwargs.get("thread")))
+				# room for a reel's video, unless a gallery or the download fallback already went with it
+				spare = 0 if (gallery or fallback) else room - sum(a.size for a in getattr(sent, "attachments", None) or [])
+				task = asyncio.create_task(after_repost(webhook, sent, watched, unique, steps, kwargs.get("thread"), spare))
 				watch_tasks.add(task)
 				task.add_done_callback(watch_tasks.discard)
 			return True, sent
@@ -1180,9 +1198,15 @@ def run_discord_bot():
 				steps.setdefault(original, []).append(f"🔎 {how}: checked again")
 				watched[original], rules[original] = fixed, rule
 			own = {e.url for e in message.embeds if e.url and utils.host_of(e.url) in OWN_EMBED_HOSTS}
-			content = await apply_better(webhook, message.id, message.content, watched, rules, steps, thread)
+			limit = getattr(getattr(message, "guild", None), "filesize_limit", 0) or 0
+			kept = getattr(message, "attachments", None) or []
+			room = limit if not kept else 0  # one video per repost: none when it has files already
+			content = await apply_better(webhook, message.id, message.content, watched, rules, steps, thread, room, kept)
 			if content is None:
 				return "skipped"
+			if not watched:
+				remember_details(steps, message.id)
+				return "fixed"  # the reel's video is attached now
 			# after switching to a better fixer, give Discord the usual moment to fetch the new preview
 			wait = 0 if content == message.content else EMBED_CHECK_AFTER
 			result = await watch_embeds(webhook, message, watched, rules, steps, thread, first_wait=wait, own=own, content=content)

@@ -180,6 +180,15 @@ def rewrite_links(text: str, links, chosen: dict) -> str:
 IG_POST_RE = re.compile(r"^/(?:[\w.]+/)?(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)")
 
 
+IG_REEL_RE = re.compile(r"^/(?:[\w.]+/)?(?:reel|reels|tv)/[A-Za-z0-9_-]+")
+
+
+def instagram_reel(url: str) -> bool:
+    """True for an Instagram reel link (/reel/, /reels/, /tv/), the posts that are always videos."""
+    parsed = urllib.parse.urlparse(url)
+    return bool(parsed.hostname and matches_domain(parsed.hostname, "instagram.com") and IG_REEL_RE.match(parsed.path))
+
+
 def instagram_shortcode(url: str) -> str | None:
     """Post id from an Instagram post/reel URL, or None (profiles, stories, share links)."""
     parsed = urllib.parse.urlparse(url)
