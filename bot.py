@@ -768,7 +768,7 @@ def run_discord_bot():
 						view.add_item(discord.ui.Button(emoji="↩️", style=discord.ButtonStyle.secondary,
 							custom_id=f"revert:{message.author.id}"))
 					if any(utils.instagram_shortcode(u) for u in chosen):
-						view.add_item(discord.ui.Button(emoji="🧹", label="Clear caption", style=discord.ButtonStyle.secondary,
+						view.add_item(discord.ui.Button(emoji="🧹", style=discord.ButtonStyle.secondary,
 							custom_id=f"clearcaption:{message.author.id}"))
 					for buttons in song_buttons.values():
 						for platform, link in buttons:

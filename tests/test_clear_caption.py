@@ -17,7 +17,7 @@ def components(done=False):
     return [discord.ActionRow({"type": 1, "components": [
         {"type": 2, "style": 5, "url": REEL, "emoji": {"name": "📷"}},
         {"type": 2, "style": 2, "custom_id": "revert:42", "emoji": {"name": "↩️"}},
-        {"type": 2, "style": 2, "custom_id": f"{'clearcaptiondone' if done else 'clearcaption'}:42", "label": "Clear caption", "emoji": {"name": "🧹"}},
+        {"type": 2, "style": 2, "custom_id": f"{'clearcaptiondone' if done else 'clearcaption'}:42", "emoji": {"name": "🧹"}},
         {"type": 2, "style": 4, "custom_id": "dellink:42", "emoji": {"name": "🗑️"}},
     ]})]
 
@@ -233,4 +233,4 @@ def test_new_instagram_repost_has_caption_button(bot, monkeypatch):
     message = LinkMessage(REEL, channel)
     asyncio.run(bot["fix_links"](message, REEL))
     view = channel.hook.sent[0][1]["view"]
-    assert any(item.custom_id == "clearcaption:42" and item.label == "Clear caption" for item in view.children)
+    assert any(item.custom_id == "clearcaption:42" and item.label is None and str(item.emoji) == "🧹" for item in view.children)
