@@ -251,7 +251,7 @@ def run_discord_bot():
 			name = utils.link_key(url).replace(":", "_").replace("/", "_")[:60]
 			return discord.File(io.BytesIO(data), filename=f"{name}{os.path.splitext(path)[1]}", spoiler=spoiler)
 
-		async def fetch_file(urls: list[str], size_limit: int, filename: str, spoiler: bool) -> discord.File | None:
+		async def fetch_file(urls: list[str], size_limit: int, filename: str, spoiler: bool, required_type: str | None = None) -> discord.File | None:
 			"""The first of urls that downloads within size_limit, as a file named filename + its extension."""
 			nonlocal http
 			if http is None or http.closed:
@@ -260,6 +260,8 @@ def run_discord_bot():
 				try:
 					async with http.get(url, timeout=aiohttp.ClientTimeout(total=40)) as resp:
 						if resp.status != 200 or (resp.content_length or 0) > size_limit:
+							continue
+						if required_type and not resp.content_type.startswith(required_type):
 							continue
 						data = await resp.read()
 						if len(data) > size_limit:
@@ -336,6 +338,22 @@ def run_discord_bot():
 			if spoiler and embed.description:
 				embed.description = f"||{embed.description}||"
 			return embed
+
+		def captions_cleared(message) -> bool:
+			# The button stores this per-message choice in Discord, including across restarts.
+			return any((getattr(item, "custom_id", None) or "").startswith("clearcaptiondone:")
+				for row in getattr(message, "components", []) for item in getattr(row, "children", []))
+
+		def without_caption(embed):
+			"""An editable rich card without its caption; retain author, media and gallery counts."""
+			data = embed.to_dict()
+			for key in ("title", "description", "fields", "provider", "video"):
+				data.pop(key, None)
+			data["type"] = "rich"
+			if embed.type == "image" and not data.get("image") and data.get("thumbnail"):
+				data["image"] = data.pop("thumbnail")
+			clean = discord.Embed.from_dict(data)
+			return clean if len(clean) or clean.image.url or clean.thumbnail.url else None
 
 		async def instagram_gallery(url: str, room: int, size_limit: int, spoiler: bool = False):
 			"""For an Instagram carousel: (files, embed, total items), so the repost carries the
@@ -596,6 +614,8 @@ def run_discord_bot():
 				if current.content != content:
 					return None  # edited with "Edit repost": leave it alone
 				if files:
+					if captions_cleared(current):
+						cards = [clean for card in cards if (clean := without_caption(card)) is not None]
 					extra = {"embeds": cards} if cards else {}
 					await webhook.edit_message(message_id, content=new, attachments=[*attachments, *files], **extra, **where)
 				else:
@@ -747,6 +767,9 @@ def run_discord_bot():
 					if any(not chosen[u].startswith("<") for u in chosen):
 						view.add_item(discord.ui.Button(emoji="↩️", style=discord.ButtonStyle.secondary,
 							custom_id=f"revert:{message.author.id}"))
+					if any(utils.instagram_shortcode(u) for u in chosen):
+						view.add_item(discord.ui.Button(emoji="🧹", label="Clear caption", style=discord.ButtonStyle.secondary,
+							custom_id=f"clearcaption:{message.author.id}"))
 					for buttons in song_buttons.values():
 						for platform, link in buttons:
 							view.add_item(discord.ui.Button(emoji=button_emoji(platform), url=link))
@@ -925,17 +948,101 @@ def run_discord_bot():
 			if not interaction.data or "custom_id" not in interaction.data:
 				return
 			cid = interaction.data["custom_id"]
-			if not cid.startswith(("dellink:", "revert:", "redo:")):
+			if not cid.startswith(("dellink:", "revert:", "redo:", "clearcaption:", "clearcaptiondone:")):
 				return
 			author_id = int(cid.split(":", 1)[1])
 			if interaction.user.id != author_id and not interaction.user.guild_permissions.manage_messages:
 				await interaction.response.send_message("Only the poster or a mod can do that.", ephemeral=True)
+				return
+			if cid.startswith(("clearcaption:", "clearcaptiondone:")):
+				await clear_caption(interaction)
 				return
 			if cid.startswith(("revert:", "redo:")):
 				await revert_repost(interaction, redo=cid.startswith("redo:"))
 				return
 			await interaction.response.defer()
 			await interaction.message.delete()
+
+		async def clear_caption(interaction):
+			"""Clear Instagram captions without throwing away an embedded or attached video."""
+			await interaction.response.defer(ephemeral=True, thinking=True)
+			files = []
+			try:
+				message = interaction.message
+				webhook = await client.fetch_webhook(message.webhook_id)
+				where = {"thread": message.channel} if isinstance(message.channel, discord.Thread) else {}
+				current = await webhook.fetch_message(message.id, **where)
+				content = current.content
+				attachments = list(current.attachments)
+				room = interaction.guild.filesize_limit - sum(a.size for a in attachments)
+				embeds, hidden, changed = [], set(), False
+				for embed in current.embeds:
+					url = embed.url or ""
+					rule = utils.fixer_rule(url, url_rules)
+					original = utils.original_link(url, rule) if rule else url
+					code = utils.instagram_shortcode(original)
+					if not code:
+						if embed.type not in (None, "rich") or embed.video.url:
+							raise ValueError("This message has another generated preview. Its caption can't be cleared safely without changing that preview.")
+						embeds.append(embed)
+						continue
+					original = utils.instagram_url(original)
+					changed |= bool(embed.title or embed.description or embed.fields)
+					if embed.video.url or embed.type == "video":
+						if room <= 0 or len(attachments) + len(files) >= 10:
+							raise ValueError("There isn't room to keep the video as an attachment. The post was left unchanged.")
+						file = await fetch_file([embed.video.url], room, f"ig_{code}", False, required_type="video/") if embed.video.url else None
+						if not file:
+							file = await download_video(original, room, False, [], why="clearing the caption")
+						if not file:
+							raise ValueError("Couldn't keep the video within this server's upload limit. The caption and video were left unchanged.")
+						files.append(file)
+						room -= file.fp.getbuffer().nbytes
+						hidden.add(code)
+						changed = True
+					else:
+						clean = without_caption(embed)
+						if clean is not None:
+							embeds.append(clean)
+				if not changed:
+					raise ValueError("No Instagram caption is showing. If the preview is still loading, try again once it appears.")
+				if hidden:
+					# Suppress just the Instagram links whose videos are now retained as files.
+					rules = [{"domain": "instagram.com"}] + [{"domain": h} for r in url_rules
+						if utils.matches_domain(r["domain"], "instagram.com") for h in utils.rule_hosts(r)]
+					matched = set()
+					for start, end, url, _ in reversed(utils.find_links(content, rules)):
+						rule = utils.fixer_rule(url, url_rules)
+						original = utils.original_link(url, rule) if rule else url
+						code = utils.instagram_shortcode(original)
+						if code in hidden:
+							content = content[:start] + f"<{url}>" + content[end:]
+							matched.add(code)
+					if matched != hidden:
+						raise ValueError("Couldn't isolate the video's preview link safely. The post was left unchanged.")
+				if len(content) > 2000:
+					raise ValueError("Keeping the video would exceed Discord's message length limit. The post was left unchanged.")
+				view = discord.ui.View.from_message(current, timeout=None)
+				for item in view.children:
+					if (getattr(item, "custom_id", None) or "").startswith(("clearcaption:", "clearcaptiondone:")):
+						item.custom_id = f"clearcaptiondone:{interaction.data['custom_id'].split(':', 1)[1]}"
+				# Downloads can take time: refuse to overwrite a simultaneous edit or another click.
+				latest = await webhook.fetch_message(message.id, **where)
+				if latest.content != current.content or captions_cleared(latest) != captions_cleared(current):
+					raise ValueError("The repost changed while the media was loading. Try again on the updated message.")
+				await webhook.edit_message(message.id, content=content, embeds=embeds,
+					attachments=[*attachments, *files], view=view, allowed_mentions=discord.AllowedMentions.none(), **where)
+				for steps in (fix_details.get(message.id) or {}).values():
+					steps.append(f"🧹 Instagram caption cleared by {interaction.user.display_name}")
+				await interaction.followup.send("🧹 Caption cleared; the media is kept.", ephemeral=True)
+			except ValueError as error:
+				await interaction.followup.send(str(error), ephemeral=True)
+			except discord.HTTPException as error:
+				await interaction.followup.send(f"Couldn't clear the caption: {error.text or error.status}", ephemeral=True)
+			finally:
+				for file in files:
+					file.close()
+					file.fp.close()
 
 		async def revert_repost(interaction, redo=False):
 			"""↩️ on a repost: put the original links back (instagram.com, x.com, reddit.com...), so
