@@ -684,23 +684,27 @@ def run_discord_bot():
 				return None
 			return new
 
-		async def replace_cover(webhook, sent, url: str, covers: set, room: int, steps: dict, thread):
-			"""In the background after a spoilered reel went out with only its cover (a spoilered link
-			has no preview, so its media is attached, and Instagram gave InstaFix just the cover): put
-			the video there instead, spoilered too. The text, card and buttons stay as they are."""
-			video = await download_video(url, room, True, steps[url], why="Instagram gave only the reel's cover", shrink=True)
+		async def replace_cover(webhook, sent, url: str, covers: set, room: int, steps: dict, thread) -> str:
+			"""For a spoilered reel posted with only its cover (a spoilered link has no preview, so its
+			media is attached, and Instagram gave InstaFix just the cover): put the video there
+			instead, spoilered like the cover. The text, card and buttons stay as they are.
+			"attached", "failed" (no video to be had) or "skipped" (deleted, or the cover is gone)."""
+			spoiler = all(name.startswith("SPOILER_") for name in covers)
+			video = await download_video(url, room, spoiler, steps[url], why="Instagram gave only the reel's cover", shrink=True)
 			if not video:
-				return
+				return "failed"
 			where = {"thread": thread} if thread else {}
 			try:
 				current = await webhook.fetch_message(sent.id, **where)
 				keep = [a for a in current.attachments if a.filename not in covers]
 				if len(keep) == len(current.attachments):
-					return  # the cover isn't there any more
+					return "skipped"  # the cover isn't there any more
 				await webhook.edit_message(sent.id, attachments=[*keep, video], **where)
 				print(f"Replaced the spoilered cover of {url} with its video", flush=True)
 			except discord.HTTPException as e:
 				print(f"Couldn't update repost {sent.id}: {e}", flush=True)
+				return "skipped"
+			return "attached"
 
 		async def after_repost(webhook, sent, watched: dict, rules: dict, steps: dict, thread, room: int = 0):
 			"""In the background after a repost: better fixers (or the reel's video attached) first,
@@ -1416,12 +1420,35 @@ def run_discord_bot():
 				return "skipped"
 			if not watched:
 				remember_details(steps, message.id)
-				return "fixed"  # the reel's video is attached now
+				return "attached"  # the reel's video
 			# after switching to a better fixer, give Discord the usual moment to fetch the new preview
 			wait = 0 if content == message.content else EMBED_CHECK_AFTER
 			result = await watch_embeds(webhook, message, watched, rules, steps, thread, first_wait=wait, own=own, content=content)
 			remember_details(steps, message.id)
 			return result
+
+		async def recheck_hidden(message, webhook, thread, how: str) -> str | None:
+			"""The same for a repost whose links are all hidden (spoilered, or <suppressed> because
+			their media is attached): a reel still showing only its cover gets its video.
+			"has video" when there's nothing to do, None when there's no reel to fix."""
+			files = getattr(message, "attachments", None) or []
+			_text, pairs = utils.revert_links(message.content, url_rules)
+			reels = [original for _fixed, original in pairs if utils.instagram_reel(original)]
+			for url in reels:
+				code = utils.instagram_shortcode(url)
+				cover = re.compile(rf"(?:SPOILER_)?{re.escape(code)}_\d+\.(?:jpe?g|png|webp)", re.IGNORECASE)
+				covers = {a.filename for a in files if cover.fullmatch(a.filename)}
+				if covers:
+					steps = fix_details.get(message.id) or {}
+					steps.setdefault(url, []).append(f"🔎 {how}: checked again")
+					limit = getattr(getattr(message, "guild", None), "filesize_limit", 0) or 0
+					room = limit - sum(a.size for a in files if a.filename not in covers)
+					result = await replace_cover(webhook, message, url, covers, room, steps, thread)
+					remember_details(steps, message.id)
+					return result
+			if reels and any(a.filename.lower().endswith((".mp4", ".mov", ".webm")) for a in files):
+				return "has video"
+			return None
 
 		async def switch_fixer(message, name: str) -> str:
 			"""A "fixlink kk"-style reply: move the repost's links to the fixer named (or "original" for
@@ -1466,9 +1493,11 @@ def run_discord_bot():
 				webhook, thread = await repost_webhook(message.channel)
 				if not webhook or message.webhook_id != webhook.id:
 					return "That isn't one of my reposts."
-				result = await recheck_repost(message, webhook, thread, how)
+				result = await recheck_repost(message, webhook, thread, how) or await recheck_hidden(message, webhook, thread, how)
 				return {
-					None: "That repost has no previewed links to fix.",
+					None: "That repost has no links I can fix (its photos or videos are attached already).",
+					"attached": "Fixed: its video is attached now.",
+					"has video": "Its video is attached already.",
 					"fine": "Its preview is fine already.",
 					"fixed": "Fixed: Discord shows the preview now.",
 					"failed": "Still no preview, sorry. Right-click it → Apps → Embed details shows what was tried.",
@@ -1476,9 +1505,11 @@ def run_discord_bot():
 				}[result]
 			if message.author.bot or not message.guild:
 				return "I only fix links in people's messages and in my reposts."
-			if not utils.find_links(message.content, url_rules):
+			# a link someone already put on a fixer (ig.reaper113.xyz/…) counts as the original link
+			text, _pairs = utils.revert_links(message.content, url_rules)
+			if not utils.find_links(text, url_rules):
 				return "That message has no links I fix."
-			sent = await fix_links(message, message.content)
+			sent = await fix_links(message, text)
 			if sent:
 				return "Fixed: reposted it with working links."
 			return "No fixer could do better for it right now. Right-click it → Apps → Embed details shows why."
@@ -1507,6 +1538,7 @@ def run_discord_bot():
 
 			results = await asyncio.gather(*(check(m) for m in reposts))
 			counts = {r: results.count(r) for r in ("fine", "fixed", "failed", "skipped")}
+			counts["fixed"] += results.count("attached")
 			what = "the last repost" if len(reposts) == 1 else f"the last {len(reposts)} reposts"
 			lines = [f"Checked {what} here: {counts['fine']} fine, {counts['fixed']} fixed."]
 			failed = [m.jump_url for m, r in zip(reposts, results) if r == "failed"]

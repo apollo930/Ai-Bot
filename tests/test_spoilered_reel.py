@@ -116,3 +116,79 @@ def test_nothing_is_added_when_the_cover_is_gone(bot, monkeypatch):
 def test_other_spoilered_posts_are_not_downloaded(bot, monkeypatch, text, kinds, expected):
     _c, _first, final, _card, edits, fake = repost(bot, monkeypatch, text, *kinds)
     assert final == expected and edits == [] and fake.args is None
+
+
+def fixlink(bot, monkeypatch, content, files, ytdlp=None, webhook_id=9):
+    """What a "fixlink" reply to this message answers, and the files it ends up with."""
+    import bot as bot_module
+
+    FakeSession.pages = {"ig.reaper113.xyz": (200, COVER_PAGE), "kkinstagram.com": (200, COVER_PAGE)}
+    monkeypatch.setattr(bot_module.asyncio, "create_subprocess_exec", ytdlp or FakeYtDlp(size=3000))
+    channel = Channel()
+    channel.hook.id = 9
+    message = types.SimpleNamespace(id=5001, content=content, embeds=[], components=[], webhook_id=webhook_id, channel=channel,
+                                    guild=types.SimpleNamespace(id=7, filesize_limit=10_000_000),
+                                    attachments=[types.SimpleNamespace(filename=n, size=10) for n in files])
+
+    async def fetch_message(mid, **kw):
+        return message
+
+    async def edit_message(mid, attachments=None, **kw):
+        message.attachments = list(attachments)
+
+    channel.hook.fetch_message, channel.hook.edit_message = fetch_message, edit_message
+    said = asyncio.run(bot["fix_one"](message, "fixlink reply"))
+    return said, [a.filename for a in message.attachments]
+
+
+SPOILERED = "||<https://ig.reaper113.xyz/reel/AbC/>||\nSpoilers but I must glaze"
+
+
+def test_fixlink_gives_an_old_spoilered_repost_its_video(bot, monkeypatch):
+    said, files = fixlink(bot, monkeypatch, SPOILERED, ["mine.png", "SPOILER_AbC_1.jpg"])
+    assert said == "Fixed: its video is attached now." and files == ["mine.png", "SPOILER_ig_AbC.mp4"]
+
+
+@pytest.mark.parametrize("content, files, expected", [
+    (SPOILERED, ["SPOILER_ig_AbC.mp4"], "Its video is attached already."),
+    ("<https://ig.reaper113.xyz/reel/AbC/>", ["ig_AbC.mp4"], "Its video is attached already."),
+    ("<https://ig.reaper113.xyz/p/AbC/>", ["AbC_1.jpg", "AbC_2.jpg"], "That repost has no links I can fix (its photos or videos are attached already)."),
+    (SPOILERED, ["someone_elses.jpg"], "That repost has no links I can fix (its photos or videos are attached already)."),
+])
+def test_fixlink_leaves_hidden_links_with_nothing_to_fix(bot, monkeypatch, content, files, expected):
+    said, after = fixlink(bot, monkeypatch, content, files)
+    assert said == expected and after == files
+
+
+def test_fixlink_keeps_the_cover_when_there_is_no_video(bot, monkeypatch):
+    said, files = fixlink(bot, monkeypatch, SPOILERED, ["SPOILER_AbC_1.jpg"], ytdlp=FakeYtDlp(error="login required"))
+    assert said.startswith("Still no preview") and files == ["SPOILER_AbC_1.jpg"]
+
+
+def test_fixlink_on_an_open_cover_only_repost_says_the_video_is_attached(bot, monkeypatch):
+    said, files = fixlink(bot, monkeypatch, "https://ig.reaper113.xyz/reel/AbC/", [])
+    assert said == "Fixed: its video is attached now." and files == ["ig_AbC.mp4"]
+
+
+@pytest.mark.parametrize("text", ["look https://ig.reaper113.xyz/reel/AbC/", "look https://www.kkinstagram.com/reel/AbC/?r=1"])
+def test_fixlink_on_a_persons_own_fixer_link_reposts_it(bot, monkeypatch, text):
+    import bot as bot_module
+
+    FakeSession.pages = {"/api/p/AbC": (200, api("image"), "application/json"), "ig.reaper113.xyz": (200, COVER_PAGE),
+                         "kkinstagram.com": (200, COVER_PAGE)}
+    monkeypatch.setattr(bot_module.asyncio, "create_subprocess_exec", FakeYtDlp(error="not needed here"))
+    channel, sent = Channel(), []
+
+    async def send(content=discord.utils.MISSING, **kw):
+        sent.append(content)
+        return Stored(content, kw["files"])
+
+    async def fetch_message(mid, **kw):
+        return Stored(sent[-1], [])
+
+    channel.hook.send, channel.hook.fetch_message = send, fetch_message
+    msg = LinkMessage(text, channel)
+    msg.webhook_id = None
+    msg.author = types.SimpleNamespace(bot=False, id=42, display_name="VB", display_avatar=types.SimpleNamespace(url="https://a/av.png"))
+    assert asyncio.run(bot["fix_one"](msg, "fixlink reply")) == "Fixed: reposted it with working links."
+    assert sent == ["look https://ig.reaper113.xyz/reel/AbC/"] and msg.deleted
