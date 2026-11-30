@@ -1,4 +1,4 @@
-import discord, os, utils, json, asyncio, time, aiohttp, io, glob, re, sys, tempfile, urllib.parse
+import discord, os, utils, json, asyncio, time, aiohttp, io, glob, re, shutil, sys, tempfile, urllib.parse
 from discord.ext import tasks
 from dotenv import load_dotenv
 from typing import Literal
@@ -31,6 +31,8 @@ REACTIONS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data",
 REACTION_NAME_RE = re.compile(r"[\w-]{1,32}")
 REACTION_TRIGGER_RE = re.compile(r";([\w-]{1,32})(?:\s+(<@!?\d+>))?")  # ;name, optionally with one @mention
 FALLBACK_TIMEOUT = 60  # seconds yt-dlp gets to fetch a post's video when no fixer embeds it
+SHRINK_SOURCE_MAX = 80 * 2**20  # a reel over the upload limit is re-encoded to fit, up to this size
+SHRINK_TIMEOUT = 300  # seconds ffmpeg gets for it (a 55 s reel takes the Pi about 50 s)
 # Discord fetches each link's preview itself, and now and then gets nothing even though the check
 # before reposting passed (our fixers run on two machines and Discord may reach the other one, or a
 # first fetch is too slow). The repost is looked at again after EMBED_CHECK_AFTER seconds.
@@ -215,15 +217,60 @@ def run_discord_bot():
 				return None, utils.KEEP_ORIGINAL
 			return None, None
 
-		async def download_video(url: str, max_bytes: int, spoiler: bool, steps: list, why: str = "no fixer worked") -> discord.File | None:
+		async def run_tool(args: list[str], timeout: float) -> str | None:
+			"""A program's output, or None when it failed or ran over timeout (it's killed then)."""
+			proc = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+			try:
+				out, _err = await asyncio.wait_for(proc.communicate(), timeout)
+			except TimeoutError:
+				return None
+			finally:
+				if proc.returncode is None:  # timed out, or the bot is stopping
+					proc.kill()
+			return out.decode(errors="replace") if proc.returncode == 0 else None
+
+		async def shrink_video(path: str, max_bytes: int, folder: str, steps: list) -> str | None:
+			"""A copy of the video at path that fits max_bytes (H.264 + AAC, which Discord plays
+			everywhere), or None. One at a time and at low priority: the fixers run on the same Pi."""
+			ffmpeg, ffprobe = shutil.which("ffmpeg"), shutil.which("ffprobe")
+			if not ffmpeg or not ffprobe:
+				steps.append("✗ the video is over this server's upload limit, and ffmpeg isn't installed to make it smaller")
+				return None
+			seconds = await run_tool([ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path], 30)
+			try:
+				plan = utils.shrink_plan(float(seconds or 0), max_bytes)
+			except ValueError:
+				plan = None
+			if not plan:
+				steps.append("✗ the video is over this server's upload limit, and too long to make it fit")
+				return None
+			bitrate, width = plan
+			small = os.path.join(folder, "small.mp4")
+			nice = shutil.which("nice")
+			async with shrink_slot:
+				done = await run_tool([
+					*([nice, "-n", "15"] if nice else []), ffmpeg, "-nostdin", "-v", "error", "-y", "-i", path,
+					"-vf", f"scale='trunc(min({width},iw)/2)*2':-2", "-c:v", "libx264", "-preset", "veryfast",
+					"-b:v", str(bitrate), "-maxrate", str(bitrate * 5 // 4), "-bufsize", str(bitrate * 2), "-pix_fmt", "yuv420p",
+					"-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart", small,
+				], SHRINK_TIMEOUT)
+			if done is None or not os.path.isfile(small) or os.path.getsize(small) > max_bytes:
+				steps.append("✗ the video is over this server's upload limit, and making it smaller didn't work")
+				return None
+			return small
+
+		async def download_video(url: str, max_bytes: int, spoiler: bool, steps: list, why: str = "no fixer worked",
+				shrink: bool = False) -> discord.File | None:
 			"""Last resort when no fixer embeds a post: fetch its video with yt-dlp (a separate process,
-			at most max_bytes and FALLBACK_TIMEOUT seconds) to attach to the repost."""
+			at most max_bytes and FALLBACK_TIMEOUT seconds) to attach to the repost. With shrink, one
+			over max_bytes is re-encoded to fit (shrink_video: up to minutes, so only in the background)."""
 			if max_bytes <= 0:
 				return None
+			fetch_max = max(max_bytes, SHRINK_SOURCE_MAX) if shrink else max_bytes
 			with tempfile.TemporaryDirectory() as tmp:
 				proc = await asyncio.create_subprocess_exec(
 					sys.executable, "-m", "yt_dlp", "--quiet", "--no-warnings", "--no-playlist",
-					"--max-filesize", str(max_bytes),
+					"--max-filesize", str(fetch_max),
 					"-f", f"b[ext=mp4][filesize<{max_bytes}]/b[filesize<{max_bytes}]/b[ext=mp4]/b",
 					"-o", os.path.join(tmp, "video.%(ext)s"), "--print", "after_move:filepath", url,
 					stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
@@ -242,12 +289,19 @@ def run_discord_bot():
 					steps.append(f"✗ download fallback: {utils.clip(why.removeprefix('ERROR: '), 150)}")
 					return None
 				size = os.path.getsize(path)
+				shrunk = ""
 				if size > max_bytes:
-					steps.append("✗ download fallback: the video is over this server's upload limit")
-					return None
+					if not shrink:
+						steps.append("✗ download fallback: the video is over this server's upload limit")
+						return None
+					small = await shrink_video(path, max_bytes, tmp, steps)
+					if not small:
+						return None
+					shrunk = f", made smaller from {size / 2**20:.1f} MB to fit"
+					path, size = small, os.path.getsize(small)
 				with open(path, "rb") as f:
 					data = f.read()
-			steps.append(f"📥 {why}, so the video was downloaded and attached ({size / 2**20:.1f} MB, yt-dlp)")
+			steps.append(f"📥 {why}, so the video was downloaded and attached ({size / 2**20:.1f} MB, yt-dlp{shrunk})")
 			name = utils.link_key(url).replace(":", "_").replace("/", "_")[:60]
 			return discord.File(io.BytesIO(data), filename=f"{name}{os.path.splitext(path)[1]}", spoiler=spoiler)
 
@@ -581,6 +635,11 @@ def run_discord_bot():
 				print(f"Switched {url} from {host} to {utils.host_of(best)} (rank {have} -> {best_rank})", flush=True)
 			return best, best_rank
 
+		def in_background(coro):
+			task = asyncio.create_task(coro)
+			watch_tasks.add(task)  # kept, so it isn't garbage-collected while running
+			task.add_done_callback(watch_tasks.discard)
+
 		async def apply_better(webhook, message_id: int, content: str, watched: dict, rules: dict, steps: dict, thread,
 				room: int = 0, attachments=()) -> str | None:
 			"""Switch the repost's links to better fixers where there are any (better_fixer). An
@@ -596,7 +655,7 @@ def run_discord_bot():
 					new = new.replace(fixed, better)
 					watched[url] = fixed = better
 				if rank is not None and rank < 3 and utils.instagram_reel(url) and not files:
-					video = await download_video(url, room, False, steps[url], why="no fixer had the reel's video, only its cover")
+					video = await download_video(url, room, False, steps[url], why="no fixer had the reel's video, only its cover", shrink=True)
 					if video:
 						files.append(video)
 						new = new.replace(fixed, f"<{fixed}>")
@@ -624,6 +683,24 @@ def run_discord_bot():
 				print(f"Couldn't update repost {message_id}: {e}", flush=True)
 				return None
 			return new
+
+		async def replace_cover(webhook, sent, url: str, covers: set, room: int, steps: dict, thread):
+			"""In the background after a spoilered reel went out with only its cover (a spoilered link
+			has no preview, so its media is attached, and Instagram gave InstaFix just the cover): put
+			the video there instead, spoilered too. The text, card and buttons stay as they are."""
+			video = await download_video(url, room, True, steps[url], why="Instagram gave only the reel's cover", shrink=True)
+			if not video:
+				return
+			where = {"thread": thread} if thread else {}
+			try:
+				current = await webhook.fetch_message(sent.id, **where)
+				keep = [a for a in current.attachments if a.filename not in covers]
+				if len(keep) == len(current.attachments):
+					return  # the cover isn't there any more
+				await webhook.edit_message(sent.id, attachments=[*keep, video], **where)
+				print(f"Replaced the spoilered cover of {url} with its video", flush=True)
+			except discord.HTTPException as e:
+				print(f"Couldn't update repost {sent.id}: {e}", flush=True)
 
 		async def after_repost(webhook, sent, watched: dict, rules: dict, steps: dict, thread, room: int = 0):
 			"""In the background after a repost: better fixers (or the reel's video attached) first,
@@ -817,9 +894,12 @@ def run_discord_bot():
 			if watched:
 				# room for a reel's video, unless a gallery or the download fallback already went with it
 				spare = 0 if (gallery or fallback) else room - sum(a.size for a in getattr(sent, "attachments", None) or [])
-				task = asyncio.create_task(after_repost(webhook, sent, watched, unique, steps, kwargs.get("thread"), spare))
-				watch_tasks.add(task)
-				task.add_done_callback(watch_tasks.discard)
+				in_background(after_repost(webhook, sent, watched, unique, steps, kwargs.get("thread"), spare))
+			# a spoilered reel that went out with only its cover gets its video
+			if gallery and gallery_url in spoilered and utils.instagram_reel(gallery_url):
+				covers = {f.filename for f in gallery[0]}
+				if not any(name.endswith(".mp4") for name in covers):
+					in_background(replace_cover(webhook, sent, gallery_url, covers, room, steps, kwargs.get("thread")))
 			return True, sent
 
 		async def note_youtube_reposts(message, text):
@@ -1086,6 +1166,7 @@ def run_discord_bot():
 		fixer_names = {}  # custom short name -> fixer host, for "fixlink <name>" (config.json "fixer_names")
 		fixed_cache = {}
 		fix_details = {}  # message id (original and repost) -> per-link attempt lines
+		shrink_slot = asyncio.Semaphore(1)  # one video re-encode at a time
 		watch_tasks = set()  # running watch_embeds checks (kept here so they aren't garbage-collected)
 		seen_links = utils.SeenLinks("links.db")
 		repost_owners = utils.RepostOwners("links.db")

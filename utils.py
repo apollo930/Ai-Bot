@@ -183,6 +183,18 @@ IG_POST_RE = re.compile(r"^/(?:[\w.]+/)?(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)")
 IG_REEL_RE = re.compile(r"^/(?:[\w.]+/)?(?:reel|reels|tv)/[A-Za-z0-9_-]+")
 
 
+def shrink_plan(seconds: float, max_bytes: int) -> tuple[int, int] | None:
+    """(video bitrate, width) that makes a video of this length fit max_bytes with 96 kbps of
+    sound, or None when it's too long to look like anything. 8% is left for the container
+    and for the encoder overshooting."""
+    if seconds <= 0:
+        return None
+    bitrate = int(max_bytes * 0.92 * 8 / seconds) - 96_000
+    if bitrate < 250_000:
+        return None
+    return bitrate, 720 if bitrate >= 900_000 else 540 if bitrate >= 500_000 else 360
+
+
 def instagram_reel(url: str) -> bool:
     """True for an Instagram reel link (/reel/, /reels/, /tv/), the posts that are always videos."""
     parsed = urllib.parse.urlparse(url)

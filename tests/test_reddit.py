@@ -29,6 +29,10 @@ class FakeResponse:
         self.status, self.content_type = status, content_type
         self.content = types.SimpleNamespace(iter_chunked=self._chunks)
         self._body = body.encode()
+        self.content_length = None
+
+    async def read(self):
+        return self._body
 
     async def json(self, content_type=None):
         import json

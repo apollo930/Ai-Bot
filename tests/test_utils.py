@@ -287,3 +287,14 @@ def test_instagram_reel():
     assert utils.instagram_reel("https://www.instagram.com/someone/reel/AbC/?igsh=x")
     assert not utils.instagram_reel("https://www.instagram.com/p/AbC/")
     assert not utils.instagram_reel("https://x.com/u/status/1")
+
+
+def test_shrink_plan():
+    limit = 10 * 2**20
+    video, width = utils.shrink_plan(54.6, limit)
+    assert 1_310_000 < video < 1_320_000 and width == 720
+    assert utils.shrink_plan(100, limit)[1] == 540 and utils.shrink_plan(200, limit)[1] == 360
+    for seconds in (10, 54.6, 100, 200):
+        video, _width = utils.shrink_plan(seconds, limit)
+        assert (video + 96_000) * seconds / 8 < limit
+    assert utils.shrink_plan(400, limit) is None and utils.shrink_plan(0, limit) is None
